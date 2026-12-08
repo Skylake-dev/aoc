@@ -78,7 +78,7 @@ for pos in range(start, start+length):
     while pos > len(seed):
         # determine the step which i am at by solving n**2 + n - 2*offset
         step: int = find_step(pos-len(seed))
-        # determine the starting position (0 indexed) for that step
+        # determine the starting position for that step
         step_start_pos: int = (step-1)*step//2 + len(seed) + 1
         # determine at which offset i am in the step
         step_offset = pos - step_start_pos
