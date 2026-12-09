@@ -1,6 +1,7 @@
 import argparse
 import time
-from typing import NamedTuple
+from typing import NamedTuple, Callable
+from enum import Enum, auto
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--test", action="store_true", help="Enable test mode")
@@ -83,6 +84,9 @@ LR = "-"
 BLOCK = "#"
 UNK = "."
 
+# available tiles to use
+possible_tiles: list[str] = [UR, UL, DR, DL, UD, LR]
+
 print_times: dict[str, int] = {
     UR: 11,
     UL: 13,
@@ -94,6 +98,239 @@ print_times: dict[str, int] = {
     BLOCK: 0,
     UNK: 0,
 }
+
+
+class Direction(Enum):
+    U = auto()
+    D = auto()
+    L = auto()
+    R = auto()
+
+
+U = Direction.U
+D = Direction.D
+L = Direction.L
+R = Direction.R
+
+# helper to determine which connections are possible from a cell
+cell_direction: dict[str, list[Direction]] = {
+    UR: [U, R],
+    UL: [U, L],
+    DR: [D, R],
+    DL: [D, L],
+    UD: [U, D],
+    LR: [L, R],
+}
+
+# find opposing directions, used to check  connections
+opposite: dict[Direction, Direction] = {U: D, D: U, L: R, R: L}
+
+# find all cells that can connect in this direction
+can_connect_to: dict[Direction, list[str]] = {
+    U: [DR, DL, UD],  # all cells that contain down can connect to up
+    D: [UR, UL, UD],  # same logic
+    L: [UR, DR, LR],
+    R: [UL, DL, LR],
+}
+
+# get coords of neighbor for a given direction
+neighbor_coord_funcs: dict[Direction, Callable[[Point], Point | None]] = {
+    U: up_c,
+    D: down_c,
+    L: left_c,
+    R: right_c,
+}
+
+
+# return the content of the neighbors
+def get_neighbors_content(
+    board: list[list[str]], cell: Point
+) -> tuple[str | None, str | None, str | None, str | None]:
+    n_rows = len(board)
+    n_cols = len(board[0])  # all rows same len
+    u, d, l, r = up_c(cell), down_c(cell), left_c(cell), right_c(cell)
+    # shorthands for neighbor contents, if present and in bounds
+    nu = board[u.x][u.y] if u and u.x < n_rows and u.y < n_cols else None
+    nd = board[d.x][d.y] if d and d.x < n_rows and d.y < n_cols else None
+    nl = board[l.x][l.y] if l and l.x < n_rows and l.y < n_cols else None
+    nr = board[r.x][r.y] if r and r.x < n_rows and r.y < n_cols else None
+    return nu, nd, nl, nr
+
+
+# return whether this tile can be placed here with the current neighbors
+# also when one neighbor is UNK then i can place a tile pointing to it
+def tile_valid(
+    tile: str, neighbors: tuple[str | None, str | None, str | None, str | None]
+) -> bool:
+    nu, nd, nl, nr = neighbors
+    n = {U: nu, D: nd, L: nl, R: nr}
+    # check all directions of the current tile, if no match the tile is invalid
+    for dir in Direction:
+        if not n[dir]:
+            # this direction is out of bounds so if the the tile points to it
+            # we must discard it
+            if dir in cell_direction[tile]:
+                return False
+        elif dir in cell_direction[tile]:
+            # this tiles points to that direction, so the neighbor in that direction
+            # must be connecting back to this, if it's not reject tile
+            # if the neighbor is still unknown, then we can accept the tile
+            if (
+                n[dir] is not None
+                and known(n[dir])
+                and n[dir] not in can_connect_to[dir]
+            ):
+                return False
+        else:
+            # this tile doesn't point to that direction, if the neighbor points to it
+            # then we need to reject the tile (if neighbor is known)
+            if n[dir] is not None and known(n[dir]) and n[dir] in can_connect_to[dir]:
+                return False
+    return True
+
+
+# exit condition for my search
+def is_loop(board: list[list[str]]) -> bool:
+    # start from a random cell and follow all connections, if i see all cells then its ok
+    to_visit: set[Point] = set(
+        [
+            Point(x, y)
+            for x in range(len(board))
+            for y in range(len(board[0]))
+            if board[x][y] != BLOCK
+        ]
+    )
+    visited: set[Point] = set()
+    # track cells that needs to be explored
+    stack: list[Point] = [next(iter(to_visit))]  # cannot subscript a set
+    while stack:
+        c = stack.pop()
+        # check each point only once
+        if c in visited:
+            continue
+        visited.add(c)
+        # check connected cells
+        for dir in cell_direction[board[c.x][c.y]]:
+            neighbor = neighbor_coord_funcs[dir](c)
+            # neighbor exists, check that it is connected
+            if (
+                neighbor is not None
+                and board[neighbor.x][neighbor.y] in can_connect_to[dir]
+            ):
+                # add to stack if already checked
+                if neighbor not in visited:
+                    stack.append(neighbor)
+            else:
+                # early exit, connection broken
+                return False
+
+    return len(visited) == len(to_visit)
+
+
+# i need an ealry reject function, build a board with possible tiles and check if it is a loop
+# after every insertion, same to is_loop but checks that the reamining possibilites can still form a loop
+def could_be_loop(board: list[list[str]]) -> bool:
+    # start from a random cell and follow all connections, if i see all cells then its ok
+    to_visit: set[Point] = set(
+        [
+            Point(x, y)
+            for x in range(len(board))
+            for y in range(len(board[0]))
+            if board[x][y] != BLOCK
+        ]
+    )
+    # track the possiblities
+    possibilities: dict[Point, list[str]] = {}
+    for c in to_visit:
+        content = board[c.x][c.y]
+        # for known cells, no problem
+        # for unknwon cells save all possibilites
+        if known(content):
+            possibilities[c] = [content]
+        else:
+            possibilities[c] = [
+                v
+                for v in possible_tiles
+                if tile_valid(
+                    v,
+                    get_neighbors_content(board, c),
+                )
+            ]
+        # early exit: if the cell has no valid choice it means it could never loop
+        if not possibilities[c]:
+            return False
+    visited: set[Point] = set()
+    # track cells that needs to be explored
+    stack: list[Point] = [next(iter(to_visit))]  # cannot subscript a set
+    while stack:
+        c = stack.pop()
+        for direction, neighbor_func in neighbor_coord_funcs.items():
+            neig = neighbor_func(c)
+            if neig not in possibilities or neig in visited:
+                continue
+            # check if any of the possible cells can be connected to the current
+            # and viceversa
+            back = opposite[direction]
+            can_leave = any(
+                direction in cell_direction[tile] for tile in possibilities[c]
+            )
+            can_enter = any(
+                back in cell_direction[tile] for tile in possibilities[neig]
+            )
+            if can_leave and can_enter:
+                visited.add(neig)
+                stack.append(neig)
+
+    while stack:
+        c = stack.pop()
+        # check each point only once
+        if c in visited:
+            continue
+        # check all neighbors if they are present
+        for dir in Direction:
+            neig = neighbor_coord_funcs[dir](c)
+            if neig not in possibilities or neig in visited:
+                # not present or already seen, skip
+                continue
+            # check if any of the possible cells can be connected to the current
+            # and viceversa
+            if any(dir in cell_direction[tile] for tile in possibilities[c]) and any(
+                opposite[dir] in cell_direction[tile]
+                for tile in possibilities[neig]  # type: ignore
+            ):
+                visited.add(neig)  # type: ignore
+                stack.append(neig)  # type: ignore
+
+    return len(visited) == len(to_visit)
+
+
+# return the index of the cell with the shortest possible valid tiles
+def get_next_cell(
+    board: list[list[str]], unknown_cells: list[Point]
+) -> tuple[Point | None, list[str]]:
+    cell: Point | None = None
+    shortest: list[str] = []
+    for c in unknown_cells:
+        # when testing a configuration i could have changed this
+        if board[c.x][c.y] != UNK:
+            continue
+        available_tiles = [
+            v
+            for v in possible_tiles
+            if tile_valid(
+                v,
+                get_neighbors_content(board, c),
+            )
+        ]
+        if not available_tiles:
+            # i found a cell with no candidates tiles
+            # it's either a dead end or the last cell found
+            return c, []
+        if not shortest or len(available_tiles) < len(shortest):
+            # update the best estimate now
+            cell = c
+            shortest = available_tiles
+    return cell, shortest
 
 
 # each condition check presence first, then the possible connections
@@ -157,12 +394,8 @@ while changed:
     to_remove: list[int] = []
     for i, cell in enumerate(unknown_cells):
         # check all possible combinations of neighbors
-        u, d, l, r = up_c(cell), down_c(cell), left_c(cell), right_c(cell)
-        # shorthands for neighbor contents, if present and in bounds
-        nu = board[u.x][u.y] if u and u.x < n_rows and u.y < n_cols else None
-        nd = board[d.x][d.y] if d and d.x < n_rows and d.y < n_cols else None
-        nl = board[l.x][l.y] if l and l.x < n_rows and l.y < n_cols else None
-        nr = board[r.x][r.y] if r and r.x < n_rows and r.y < n_cols else None
+        # this can probably be done in a smarter way but too late
+        nu, nd, nl, nr = get_neighbors_content(board, cell)
         # here i save the replacement cell if needed
         # i assume only one possibility is correct so the order of checking doesn't matter
         # and that all unknown position could be filled if more info where given
@@ -271,6 +504,94 @@ print(f"Took {part1_time:.6f} seconds")
 # part 2
 part2_start = time.perf_counter()
 
+
+# iterate over the whole board and try to guess tiles until all have been guessed
+# if no choice can be made backtrack (depth first attempts)
+# use a stack to track tried cells
+# for a cell to be valid i need to ensure
+# - it doesn't lead off the board
+# - it doesn't lead into a block
+# - if a neighbor points towards it, then it must also point towards it
+# - if a neighbor doesn't point towards it, then it must also not point towards it
+# i can start from the list of unknown from before
+# the stack needs to save: current cell, tried possibilities for that cell
+# to store that i save the list with the current index up to which it has been tested
+stack: list[tuple[int, list[str], int]] = []
+# initialize the stack with the first cell
+cell, tiles = get_next_cell(board, unknown_cells)
+assert cell is not None
+cell_idx = unknown_cells.index(cell)
+stack.append(
+    (
+        cell_idx,  # save only the index
+        tiles,
+        0,
+    )
+)
+# go on until all elements have been popped
+it = 0
+while stack:
+    # exit condition, all cells have been tried and it's a loop
+    if len(stack) >= len(unknown_cells):
+        if is_loop(board):
+            print("loop")
+            break
+        else:
+            print("no loop")
+    cell_idx, tiles, idx = stack[-1]
+    cell = unknown_cells[cell_idx]
+    if test:
+        print("stack element", cell, tiles, idx)
+    # if no tiles are valid it means that i am stuck
+    # i need to pop until i have another tile to try
+    # remember to restore cells when popping
+    while idx >= len(tiles):
+        board[cell.x][cell.y] = UNK
+        stack.pop()
+        cell_idx, tiles, idx = stack[-1]
+        cell = unknown_cells[cell_idx]
+    # now i know that tiles and idx are valid
+    # try one change on the board
+    board[cell.x][cell.y] = tiles[idx]
+    # update the stack, i have 2 cases
+    # - there are still tiles to be tried for this cell -> update element
+    # - no more tiles for this cell -> new stack element
+    idx += 1
+    # update current stack element and add new
+    stack[-1] = (cell_idx, tiles, idx)
+    # another optmization, if reamining tiles cannot form a loop, exit
+    if not could_be_loop(board):
+        continue
+    # trying cells in order is too slow, as next cell choose the one with
+    # the fewest possible choices so in theory if a cell is already unsolvable
+    # i can backtrack immediately
+    next_cell, tiles = get_next_cell(board, unknown_cells)
+    if not next_cell:
+        # if i didn't assign all i need to backtrack
+        # this is a bit of a hack, but assign stack with empty data so that next iteration
+        # will pop elements
+        stack.append((cell_idx, [], 0))
+    else:
+        next_cell_idx = unknown_cells.index(next_cell)
+        if next_cell_idx < len(unknown_cells):
+            stack.append(
+                (
+                    next_cell_idx,
+                    tiles,
+                    0,
+                )
+            )
+    if test:
+        print(
+            f"iteration {it} done: stack size = {len(stack)} (total unfilled: {len(unknown_cells)})"
+        )
+        # print(stack)
+    it += 1
+
+
+print_time = compute_print_time(board)
+
+
 part2_time = time.perf_counter() - part2_start
-print(f"{prefix}[2026_day{day}] part 2: {day}")
+print(f"{prefix}[2026_day{day}] part 2: {print_time}")
 print(f"Took {part2_time:.6f} seconds")
